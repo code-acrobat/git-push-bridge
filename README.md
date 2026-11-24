@@ -236,9 +236,9 @@ move the port the rewrite points at.
 
 **Not an MCP server** — nothing registers in any config, no tools appear in
 the agent's toolset; the client is plain `git`. A sandbox can push the
-moment three things hold: the bridge is up on the host (`up`), the port is
-granted (`open_port`), and the URL rewrite reaches git's environment (the
-`allow_vars` entries + exports below). Then `git push` just works.
+moment three things hold: the bridge is up on the host (`up`), outbound access
+to its loopback port is granted, and the URL rewrite reaches git's environment
+(the exports below). Then `git push` just works.
 
 The whole point: the bridge lives on the host, the sandbox only needs to
 *reach* the loopback port and *receive* the URL rewrite. The token itself
