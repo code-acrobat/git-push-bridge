@@ -1,11 +1,13 @@
 # git-push-bridge
 
-A loopback git **push** bridge: plain `git push` gets a credential it must never
-see. One node file, no dependencies, token fetched on the host per request.
+A loopback git bridge: plain `git push` — and `clone` / `fetch` / `pull`
+once the rules allow them — gets a credential it must never see. One node
+file plus a small rules file, no dependencies, token fetched on the host
+per request.
 
 Works for **either GitHub or GitLab** — defaults are GitHub, the knobs in
 *Knobs* retarget it (the GitLab example below). Other forges and any further
-magic: point your own agent at the Knobs table; this stays a two-file PoC.
+magic: point your own agent at the Knobs table; this stays a small PoC.
 
 ## The problem
 
@@ -59,16 +61,57 @@ git push
   never written to disk, never logged (log = timestamp, method, path, status).
 - **Browser guard**: requests carrying `Origin` / `Sec-Fetch-Site` → 403; a web
   page must not be able to drive an authenticated push.
-- **Push-scoped rewrite**: `pushInsteadOf`, not `insteadOf` — fetch, clone and
-  `ls-remote` keep going direct (or through the MCP), only push is redirected.
+- **Rules-gated**: `git-push-bridge.rules.json` decides what is served at
+  all (see *Rules*). Shipped default serves `push` only, so the documented
+  rewrite is `pushInsteadOf` — fetch, clone and `ls-remote` keep going
+  direct (or through the MCP). Add `fetch` to `serve` and the rewrite
+  becomes `insteadOf` to route reads through the bridge too.
 
 ## Install
 
 ```sh
+mkdir -p ~/.config/git-push-bridge
 cp git-push-bridge.mjs git-push-bridge.sh ~/.local/bin/
+cp git-push-bridge.rules.json ~/.config/git-push-bridge/rules.json
 git-push-bridge.sh up      # nohup; log ~/.local/state/git-push-bridge/git-push-bridge.log
 git-push-bridge.sh status  # up (pid N), port 3721: 200
 ```
+
+The rules file lives at `~/.config/git-push-bridge/rules.json` (the one
+config path the bridge reads); a missing file fails closed — every request
+`403`, reason in the log and in `curl http://127.0.0.1:3721/`.
+
+## Rules: what is served
+
+`~/.config/git-push-bridge/rules.json`. Read **once at startup** —
+edit, then `git-push-bridge.sh down && up` to apply. Fail closed: a missing
+file, malformed JSON, or a missing/empty `serve` list serves **nothing**;
+every request gets `403 push-bridge: rules unusable: <reason>` before any
+token is fetched. Users explicitly enable what they want.
+
+```json
+{
+  "serve": ["fetch", "push"],
+  "scope": ["my-login", "my-org/widgets"]
+}
+```
+
+| key | values | meaning |
+|-----|--------|---------|
+| `serve` | `"fetch"`, `"push"` (at least one) | which operations the bridge answers. `fetch` = every read — clone, fetch, pull, `ls-remote` are one wire operation (`git-upload-pack`). `push` = `git-receive-pack`. Unknown names refuse the whole file (a typo must not silently widen or narrow access). |
+| `scope` | array of `owner` or `owner/repo` | which repos may be touched — **both directions**. Omit the key entirely for all repos; `[]` is deny-all (a truncated list denies instead of unscoping). Matching is case-insensitive, prefix-boundary: `my-org` covers every repo (and GitLab subgroup) under it, `my-org/widgets` is exactly that repo. |
+
+Shipped default is `{"serve": ["push"]}`: today's behavior, reads stay off
+until you add `"fetch"`. Enabling `fetch` also means the client rewrite must
+cover reads — use `url.<base>.insteadOf` instead of `pushInsteadOf` (see
+*Example: GitHub*).
+
+Anything that is not a git smart-HTTP endpoint naming a repo (dumb HTTP,
+LFS, API paths, `/search`, an unparseable URL) is refused outright: the
+token never rides an arbitrary path on the forge host. `GET /` is answered locally — that is the health probe
+`git-push-bridge.sh status` uses; it needs no rules and touches no upstream.
+`DENY_REFS` (env) is orthogonal and still applies on top: ref-level push
+gating inside an enabled, in-scope push.
 
 ### Optional: systemd user unit
 
@@ -112,6 +155,7 @@ Default configuration, no env needed — `TARGET=github.com`, `TOKEN_CMD='gh aut
 git-push-bridge.sh up && git-push-bridge.sh status   # expect 200
 
 # point one repo at the bridge (rewrite travels with the repo)
+# default rules serve push only -> pushInsteadOf; fetch enabled? use insteadOf
 git -C <repo> config --local \
   url."http://127.0.0.1:3721/".pushInsteadOf https://github.com/
 
@@ -135,9 +179,8 @@ from that host goes through the bridge (so keep it up, or `--unset`):
 git config --global url."http://127.0.0.1:3721/".pushInsteadOf https://github.com/
 ```
 
-Check auth without pushing anything:
-
 ```sh
+# with default (push-only) rules, check push auth without pushing anything:
 # unauthenticated: 401, via bridge (token injected): 200
 curl -s -o /dev/null -w '%{http_code}\n' 'https://github.com/<o>/<r>.git/info/refs?service=git-receive-pack'
 curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:3721/<o>/<r>.git/info/refs?service=git-receive-pack'
@@ -164,7 +207,10 @@ git push origin main
 Notes: `BASIC_USER=oauth2` is GitLab's documented username for OAuth tokens
 (your own username also works). Against a repo you may not push, GitLab
 answers `403 You are not allowed to push code to this project` with valid
-creds vs `401` with bad ones.
+creds vs `401` with bad ones. The rewrite key follows the rules as above
+(`pushInsteadOf` for the shipped push-only default, `insteadOf` once
+`fetch` is served); scope entries for GitLab are full paths (`group`,
+`group/subgroup`).
 
 ## Knobs
 
@@ -181,8 +227,10 @@ move the port the rewrite points at.
 
 ## Gotchas
 
-- **Bridge down = push hangs** (on this WSL box a closed loopback port drops
-  instead of refusing). `git-push-bridge.sh status` first, always.
+- **Bridge down = rewritten operations hang** (on this WSL box a closed
+  loopback port drops instead of refusing) — with the shipped push-only
+  rules that is pushes; add `fetch` to `serve` and reads hang too.
+  `git-push-bridge.sh status` first, always.
 - Repo-local rewrite also redirects pushes you run **on the host** — keep the
   bridge up, or use the session-env variant if you only want it inside a session.
 - `502` = `TOKEN_CMD` failed or upstream error; the log has the reason.
@@ -226,19 +274,22 @@ export GIT_CONFIG_VALUE_0='https://github.com/'
 ```
 
 - The sandboxed `git config` stays untouched (omac grants repo config
-  read-only), the token stays host-side, and only push is redirected.
+  read-only), the token stays host-side, and only what the rules `serve`
+  is redirected.
 
 Any other sandboxed setup needs the same two things: outbound access to
 `127.0.0.1:3721` and the rewrite passed via environment.
 
 ## Security notes (honest)
 
-This is two files of PoC plumbing, not a hardened product:
+This is a few files of PoC plumbing, not a hardened product:
 
 - **The listener is unauthenticated.** Anything that can reach
-  `127.0.0.1:3721` can push wherever the token may push. The mitigations
-  are loopback binding, the browser guard, and the sandbox port grant —
-  there is no per-repo or per-caller check inside the bridge.
+  `127.0.0.1:3721` can request whatever the rules serve. The mitigations
+  are loopback binding, the browser guard, the `serve` / `scope` rules (a
+  truncated or broken config refuses instead of widening), and the sandbox
+  port grant — there is still no per-caller check inside the bridge: one
+  loopback client is as good as another.
 - **If the bridge process is compromised, the token is too** — it shells
   out to `TOKEN_CMD` on the host. Same trust level as running `gh` there.
 - Loopback traffic is plain HTTP (local only); TLS to the forge terminates
@@ -271,4 +322,5 @@ binds those (no MCP tool configures it).
 
 ## Scope
 
-Push-only plumbing: no rules file, no caching, reads never touch this listener.
+Smart-HTTP plumbing: one rules file decides what is served and for which
+repos (fail closed), no caching, no API, no auth of its own.
