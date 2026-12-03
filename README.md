@@ -5,9 +5,10 @@ once the rules allow them — gets a credential it must never see. One node
 file plus a small rules file, no dependencies, token fetched on the host
 per request.
 
-Works for **either GitHub or GitLab** — defaults are GitHub, the knobs in
-*Knobs* retarget it (the GitLab example below). Other forges and any further
-magic: point your own agent at the Knobs table; this stays a small PoC.
+Works for **GitHub, GitLab and Bitbucket** — defaults are GitHub, the knobs in
+*Knobs* retarget it (the GitLab and Bitbucket examples below). Any forge that
+speaks git smart-HTTP behind a token works the same way; this stays a small
+PoC.
 
 ## The problem
 
@@ -212,6 +213,48 @@ creds vs `401` with bad ones. The rewrite key follows the rules as above
 `fetch` is served); scope entries for GitLab are full paths (`group`,
 `group/subgroup`).
 
+## Example: Bitbucket (Data Center / Server)
+
+Same bridge, its own instance and port. Bitbucket serves git over HTTP under
+`/scm/<PROJECT>/<repo>.git` and accepts a **personal access token** (or an HTTP
+access token) as the Basic password, with **your own username**:
+
+```sh
+export TARGET=bitbucket.example.com BASIC_USER="$USER"
+export TOKEN_CMD='printf %s "$BITBUCKET_TOKEN"'   # any command printing the token
+mkdir -p ~/.local/state/git-push-bridge
+nohup env PORT=3722 TARGET BASIC_USER TOKEN_CMD \
+  node ~/.local/bin/git-push-bridge.mjs \
+  >~/.local/state/git-push-bridge/bitbucket-bridge.log 2>&1 &
+```
+
+The rewrite has to carry the `/scm` segment itself — `pushInsteadOf` replaces a
+prefix, it cannot insert one mid-path — so point the prefix at
+`http://127.0.0.1:3722/scm/`:
+
+```sh
+# ssh remote (scp-like remotes work too: git@bitbucket.example.com:PROJECT/repo.git)
+git -C <repo> config --local \
+  url."http://127.0.0.1:3722/scm/".pushInsteadOf ssh://git@bitbucket.example.com:122/
+# …or an https remote
+git -C <repo> config --local \
+  url."http://127.0.0.1:3722/scm/".pushInsteadOf https://bitbucket.example.com/
+```
+
+Check auth without pushing anything (401 = wrong username/token pair or no push
+permission, 502 = `TOKEN_CMD` failed):
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' \
+  'http://127.0.0.1:3722/scm/<PROJECT>/<repo>.git/info/refs?service=git-receive-pack'
+```
+
+Notes: the bridge dials `TARGET` on **443** — a DC on another HTTPS port needs
+that line changed in `git-push-bridge.mjs`. A private CA is the usual
+`NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. `BASIC_USER` must be a real username the
+token belongs to; a generic name is rejected. Keep `DENY_REFS` on for the
+default branches, as with the other forges.
+
 ## Knobs
 
 | env        | default         | meaning                                  |
@@ -241,31 +284,24 @@ move the port the rewrite points at.
 
 **Not an MCP server** — nothing registers in any config, no tools appear in
 the agent's toolset; the client is plain `git`. A sandbox can push the
-moment three things hold: the bridge is up on the host (`up`), the port is
-granted (`open_port`), and the URL rewrite reaches git's environment (the
-`allow_vars` entries + exports below). Then `git push` just works.
+moment three things hold: the bridge is up on the host (`up`), outbound access
+to its loopback port is granted, and the URL rewrite reaches git's environment
+(the exports below). Then `git push` just works.
 
 The whole point: the bridge lives on the host, the sandbox only needs to
 *reach* the loopback port and *receive* the URL rewrite. The token itself
 never crosses that boundary — `TOKEN_CMD` runs host-side in the bridge.
 
-**omac** — sandbox network/env policy lives in the machine-global file
-`~/.config/omac/sandbox-profiles/default.json` (not in any profile's config):
+**A sandbox that filters env and network** grants the same two things in its own
+profile — outbound access to the bridge port, and the rewrite variables passed
+into the session:
 
-```json
-{
-  "open_port": [3719, 3721],
-  "environment": {
-    "allow_vars": ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]
-  }
-}
-```
-
-- `open_port: [3721]` lets the sandbox talk to the bridge;
-  `allow_vars` passes exactly the three rewrite vars in — exact names, not
-  a `GIT_CONFIG_*` wildcard, so nothing else from the host env can ride
-  along (add `GIT_CONFIG_KEY_1` / `_VALUE_1` if you ever need a second
-  rewrite slot):
+- **the port** (`3721` here) is what lets the sandbox reach the bridge;
+- **the rewrite** travels as environment: `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`. Prefer those three exact names over
+  a `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` prefix — a prefix works too (useful
+  when several rewrite slots are needed) but it widens what a launcher may hand
+  into the sandbox:
 
 ```sh
 export GIT_CONFIG_COUNT=1
@@ -273,9 +309,8 @@ export GIT_CONFIG_KEY_0='url.http://127.0.0.1:3721/.pushInsteadOf'
 export GIT_CONFIG_VALUE_0='https://github.com/'
 ```
 
-- The sandboxed `git config` stays untouched (omac grants repo config
-  read-only), the token stays host-side, and only what the rules `serve`
-  is redirected.
+- The sandboxed `git config` stays untouched, the token stays host-side, and
+  only what the rules `serve` is redirected.
 
 Any other sandboxed setup needs the same two things: outbound access to
 `127.0.0.1:3721` and the rewrite passed via environment.

@@ -5,7 +5,7 @@
 // client. What is answered at all comes from ~/.config/git-push-bridge/rules.json:
 // `serve` picks operations, `scope` picks repos, and the file is fail closed -
 // no usable rules = every request 403 before any token lookup (README "Rules").
-// Defaults = GitHub via `gh`; for GitLab: TARGET=gitlab.com BASIC_USER=oauth2
+// Defaults = GitHub via `gh`; GitLab: TARGET=gitlab.com BASIC_USER=oauth2; Bitbucket DC: see README
 // and a TOKEN_CMD that prints the token (see README.md).
 // DENY_REFS='refs/heads/main' refuses pushes naming those refs with 403
 // before any token lookup or upstream contact (agents route through here,
@@ -137,6 +137,7 @@ function parseCommands(buf) {
     if (len < 4) return false
     const end = i + len
     if (end > buf.length) return null // incomplete pkt-line, wait for more
+    // git puts the capability list after a NUL on the same line: keep the command only.
     const line = buf.toString("utf8", i + 4, end).split("\0")[0].replace(/\n$/, "")
     if (line.startsWith("refname=")) refs.push(line.slice(8).trim())
     else {
@@ -252,6 +253,10 @@ if (process.argv.includes("--selftest")) {
     ["refs/heads/a", "refs/heads/main"], "two updates")
   eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\n"), flush])),
     ["refs/heads/main"], "refname= form")
+  eq(parseCommands(Buffer.concat([pkt(`${oid1} ${oid2} refs/heads/main\u0000 report-status side-band-64k\n`), flush])),
+    ["refs/heads/main"], "v0 create with a capability list")
+  eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\u0000 report-status\n"), flush])),
+    ["refs/heads/main"], "refname= with a capability list")
   eq(parseCommands(Buffer.from("zzzz")), false, "malformed header")
   eq(parseCommands(pkt("garbage\n")), null, "non-pkt garbage without flush")
   const d = makeDenier("refs/heads/main, refs/heads/release-*")
