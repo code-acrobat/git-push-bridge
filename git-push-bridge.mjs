@@ -2,7 +2,7 @@
 // git smart-HTTP -> loopback bridge. The client only ever sees
 // http://127.0.0.1:<PORT>/ (url.*.pushInsteadOf / insteadOf); the token is
 // fetched on the host per request and injected here, so it never reaches the
-// client. What is answered at all comes from ~/.config/git-push-bridge/rules.json:
+// client. What is answered at all comes from $RULES_FILE (default ~/.config/git-push-bridge/rules.json):
 // `serve` picks operations, `scope` picks repos, and the file is fail closed -
 // no usable rules = every request 403 before any token lookup (README "Rules").
 // Defaults = GitHub via `gh`; GitLab: TARGET=gitlab.com BASIC_USER=oauth2; Bitbucket DC: see README
@@ -17,9 +17,12 @@ import { execSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { homedir } from "node:os"
+import { createHash, timingSafeEqual } from "node:crypto"
 
 const PORT = Number(process.env.PORT || 3721)
+const HOST = process.env.HOST || "127.0.0.1" // anything else exposes an unauthenticated listener: firewall it (README "Binding")
 const TARGET = process.env.TARGET || "github.com"
+const AUTH_TOKEN = process.env.AUTH_TOKEN || "" // shared secret the client must present as a Bearer; empty = no client auth
 const TOKEN_CMD = process.env.TOKEN_CMD || "gh auth token"
 const BASIC_USER = process.env.BASIC_USER || "x-access-token"
 const MAX_CMDS = 1 << 20 // command sections are tiny; 1 MB of one is an attack, not a push
@@ -31,6 +34,22 @@ const HOP = new Set([
   "proxy-authorization",
   "proxy-connection",
 ])
+
+// Non-loopback bind without client auth = open credential relay: refuse to start.
+function bindError(host, authToken) {
+  return authToken || /^(127\.|::1$|localhost$)/.test(host)
+    ? null
+    : `HOST=${host} is not loopback: set AUTH_TOKEN (README "Binding")`
+}
+
+// Constant-time Bearer check (digests, so length never leaks). No token configured = open.
+function bearerOk(header, authToken) {
+  if (!authToken) return true
+  const m = /^Bearer (.+)$/.exec(header || "")
+  if (!m) return false
+  const h = (s) => createHash("sha256").update(s).digest()
+  return timingSafeEqual(h(m[1]), h(authToken))
+}
 
 const token = () => execSync(TOKEN_CMD, { encoding: "utf8" }).trim()
 
@@ -124,7 +143,7 @@ function parseSmart(url) {
   return repo ? { op, repo } : null
 }
 
-const RULES_FILE = join(homedir(), ".config", "git-push-bridge", "rules.json")
+const RULES_FILE = process.env.RULES_FILE || join(homedir(), ".config", "git-push-bridge", "rules.json")
 let serve = new Set()
 let scopeAllow = () => false
 let denyRef = null // set when the rules list denyRefs
@@ -331,8 +350,20 @@ if (process.argv.includes("--selftest")) {
   eq(normalize("/evil/..\\acme/r.git/git-upload-pack"), "/acme/r.git/git-upload-pack", "backslash normalized")
   eq(normalize("/acme/x/%2e%2e/r.git/git-upload-pack?a=1"), "/acme/r.git/git-upload-pack?a=1", "dot segment + query")
   eq(normalize("//"), null, "unparseable URL")
+  eq([bearerOk(undefined, ""), bearerOk("Bearer x", "s3cret"), bearerOk("Bearer s3cret", "s3cret"),
+      bearerOk(undefined, "s3cret"), bearerOk("Basic s3cret", "s3cret")],
+    [true, false, true, false, false], "bearer: open without token, exact match with")
+  eq([bindError("127.0.0.1", ""), bindError("::1", ""), bindError("0.0.0.0", "") !== null,
+      bindError("0.0.0.0", "t"), bindError("10.0.0.5", "") !== null],
+    [null, null, true, null, true], "non-loopback bind needs AUTH_TOKEN")
   console.log("selftest ok")
   process.exit(0)
+}
+
+const badBind = bindError(HOST, AUTH_TOKEN)
+if (badBind) {
+  console.error(`push-bridge: ${badBind}`)
+  process.exit(1)
 }
 
 http.createServer((req, res) => {
@@ -349,6 +380,8 @@ http.createServer((req, res) => {
     res.end(`push-bridge ok (${rulesDesc})\n`)
     return
   }
+  // 403, not 401: a 401 would make git prompt for credentials instead of failing.
+  if (!bearerOk(req.headers.authorization, AUTH_TOKEN)) return refuse(req, res, "missing or wrong bearer token")
   if (rulesError) return refuse(req, res, `rules unusable: ${rulesError}`)
   // forward exactly what was validated: the parser normalizes `\` and dot segments, the forge may not
   const norm = normalize(req.url)
@@ -363,6 +396,6 @@ http.createServer((req, res) => {
     return
   }
   forward(req, res)
-}).listen(PORT, "127.0.0.1", () => {
-  console.log(`push-bridge on 127.0.0.1:${PORT} -> https://${TARGET}/ ${rulesDesc}`)
+}).listen(PORT, HOST, () => {
+  console.log(`push-bridge on ${HOST}:${PORT} -> https://${TARGET}/ ${rulesDesc}${AUTH_TOKEN ? ", client auth on" : ""}`)
 })
