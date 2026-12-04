@@ -1,22 +1,27 @@
 #!/usr/bin/env node
-// git smart-HTTP -> loopback push bridge. The client only ever sees
-// http://127.0.0.1:<PORT>/ (url.*.pushInsteadOf); the token is fetched on the
-// host per request and injected here, so it never reaches the client.
+// git smart-HTTP -> loopback bridge. The client only ever sees
+// http://127.0.0.1:<PORT>/ (url.*.pushInsteadOf / insteadOf); the token is
+// fetched on the host per request and injected here, so it never reaches the
+// client. What is answered at all comes from ~/.config/git-push-bridge/rules.json:
+// `serve` picks operations, `scope` picks repos, and the file is fail closed -
+// no usable rules = every request 403 before any token lookup (README "Rules").
 // Defaults = GitHub via `gh`; GitLab: TARGET=gitlab.com BASIC_USER=oauth2; Bitbucket DC: see README
 // and a TOKEN_CMD that prints the token (see README.md).
-// DENY_REFS='refs/heads/main' refuses pushes naming those refs with 403
-// before any token lookup or upstream contact (agents route through here,
-// humans don't — see README "Hardening").
+// rules `denyRefs` (e.g. ["refs/heads/main"]) refuses pushes naming those refs
+// with 403 before any token lookup or upstream contact (agents route through
+// here, humans don't — see README "Hardening").
 // ponytail: plain nohup start; promote to a systemd user unit if it must survive reboots.
 import http from "node:http"
 import https from "node:https"
 import { execSync } from "node:child_process"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+import { homedir } from "node:os"
 
 const PORT = Number(process.env.PORT || 3721)
 const TARGET = process.env.TARGET || "github.com"
 const TOKEN_CMD = process.env.TOKEN_CMD || "gh auth token"
 const BASIC_USER = process.env.BASIC_USER || "x-access-token"
-const DENY_SPEC = process.env.DENY_REFS || ""
 const MAX_CMDS = 1 << 20 // command sections are tiny; 1 MB of one is an attack, not a push
 const HOP = new Set([
   "connection",
@@ -29,16 +34,119 @@ const HOP = new Set([
 
 const token = () => execSync(TOKEN_CMD, { encoding: "utf8" }).trim()
 
-// exact names or `*`-prefix globs, comma/space separated; empty spec = never matches
-function makeDenier(spec) {
-  const pats = spec.split(/[\s,]+/).filter(Boolean)
+// exact ref names or `*`-suffix globs; empty list = never matches
+function makeDenier(pats) {
   return (ref) => pats.some((p) => (p.endsWith("*") ? ref.startsWith(p.slice(0, -1)) : ref === p))
 }
-const denyRef = makeDenier(DENY_SPEC)
+
+// Rules file: which operations are served, for which repos. Read once at
+// start (edit the file, then down + up). Anything unusable = every request
+// 403 with the reason, before any token lookup - users explicitly enable
+// what they want, nothing is served by interpretation.
+function parseRules(cfg) {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("not a JSON object")
+  if (!Array.isArray(cfg.serve) || !cfg.serve.length)
+    throw new Error('missing or empty "serve" (need "fetch" or "push")')
+  for (const s of cfg.serve)
+    if (s !== "fetch" && s !== "push")
+      throw new Error(`unknown serve entry ${JSON.stringify(s)} (need "fetch" or "push")`)
+  const serve = new Set(cfg.serve)
+  let scope = () => true
+  let desc = "scope all repos"
+  if (cfg.scope !== undefined) {
+    if (!Array.isArray(cfg.scope))
+      throw new Error('"scope" must be an array of "owner" or "owner/repo" strings')
+    for (const e of cfg.scope)
+      if (typeof e !== "string" || !e.trim())
+        throw new Error(`bad scope entry ${JSON.stringify(e)} (need "owner" or "owner/repo")`)
+    const entries = cfg.scope.map((e) => e.trim().toLowerCase())
+    // present even empty = active; an empty list matches nothing (deny-all)
+    scope = (repo) => {
+      const p = repo.toLowerCase()
+      return entries.some((e) => p === e || p.startsWith(e + "/"))
+    }
+    desc = `scope ${entries.join(",") || "deny-all"}`
+  }
+  let deny = null
+  if (cfg.denyRefs !== undefined) {
+    if (!Array.isArray(cfg.denyRefs))
+      throw new Error('"denyRefs" must be an array of ref names (exact or "refs/heads/x*")')
+    for (const e of cfg.denyRefs)
+      if (typeof e !== "string" || !e.trim())
+        throw new Error(`bad denyRefs entry ${JSON.stringify(e)} (need a ref name)`)
+    if (cfg.denyRefs.length) {
+      deny = makeDenier(cfg.denyRefs.map((e) => e.trim()))
+      desc += `, denyRefs ${cfg.denyRefs.join(",")}`
+    }
+  }
+  return { serve, scope, deny, desc }
+}
+
+// Canonical path+query, or null when the URL does not parse. parseSmart and
+// the upstream request must see this same string.
+function normalize(url) {
+  try {
+    const u = new URL(url, "http://x")
+    return u.pathname + u.search
+  } catch {
+    return null
+  }
+}
+
+// A git smart-HTTP request: {op, repo} for a fetch/push endpoint naming a
+// repo, null otherwise (dumb HTTP, LFS, API paths, no repo segment, or a
+// URL the parser rejects - e.g. `//`, which would otherwise throw and kill
+// the process). Null is refused, never forwarded - the token must not ride
+// arbitrary paths on the forge host.
+function parseSmart(url) {
+  let u
+  try {
+    u = new URL(url, "http://x")
+  } catch {
+    return null
+  }
+  const p = u.pathname
+  let op = null
+  if (p.endsWith("/info/refs")) {
+    const svc = u.searchParams.get("service")
+    op = svc === "git-upload-pack" ? "fetch" : svc === "git-receive-pack" ? "push" : null
+  } else if (p.endsWith("/git-upload-pack")) op = "fetch"
+  else if (p.endsWith("/git-receive-pack")) op = "push"
+  if (!op) return null
+  // /owner/repo.git/info/refs... -> owner/repo (nested GitLab paths keep
+  // their full depth; .git is optional). Strip the service suffix off the
+  // raw pathname first: after a leading-slash strip `/info/refs` would no
+  // longer match and would be mistaken for a repo named `info/refs`.
+  let repo = p
+  for (const s of ["/info/refs", "/git-upload-pack", "/git-receive-pack"])
+    if (repo.endsWith(s)) repo = repo.slice(0, -s.length)
+  repo = repo.replace(/^\/+/, "").replace(/\.git$/, "").toLowerCase()
+  return repo ? { op, repo } : null
+}
+
+const RULES_FILE = join(homedir(), ".config", "git-push-bridge", "rules.json")
+let serve = new Set()
+let scopeAllow = () => false
+let denyRef = null // set when the rules list denyRefs
+let rulesDesc = ""
+let rulesError = null
+try {
+  const r = parseRules(JSON.parse(readFileSync(RULES_FILE, "utf8")))
+  serve = r.serve
+  scopeAllow = r.scope
+  denyRef = r.deny
+  rulesDesc = `serve ${[...serve].join("+")}, ${r.desc}`
+} catch (e) {
+  rulesError = e.code === "ENOENT" ? `missing ${RULES_FILE}` : e.message
+  rulesDesc = `serve NONE: ${rulesError}`
+}
 
 // Push command section: pkt-lines up to the flush-pkt. Returns the ref names,
 // null while more bytes are needed, false if malformed (caller fails closed).
-// v0 form `<old> SP <new> SP <refname>` (optional capability list); `refname=` also parsed.
+// v0 form `<old> SP <new> SP <refname>` — real git terminates the refname
+// with NUL + capability list (`refs/heads/main\x00report-status`), cut at the
+// NUL before matching or denyRefs exact matches silently miss (fail-open).
+// `refname=` also parsed.
 function parseCommands(buf) {
   const refs = []
   let i = 0
@@ -52,7 +160,7 @@ function parseCommands(buf) {
     const end = i + len
     if (end > buf.length) return null // incomplete pkt-line, wait for more
     // git puts the capability list after a NUL on the same line: keep the command only.
-    const line = buf.toString("utf8", i + 4, end).replace(/\n$/, "").split("\0")[0]
+    const line = buf.toString("utf8", i + 4, end).split("\0")[0].replace(/\n$/, "")
     if (line.startsWith("refname=")) refs.push(line.slice(8).trim())
     else {
       const f = line.split(" ")
@@ -61,6 +169,13 @@ function parseCommands(buf) {
     i = end
   }
   return null
+}
+
+function refuse(req, res, why) {
+  console.log(`${new Date().toISOString()} DENIED ${req.url} (${why})`)
+  if (!res.headersSent) res.writeHead(403, { "content-type": "text/plain" })
+  res.end(`push-bridge: ${why}\n`)
+  req.resume() // drain whatever else the client keeps sending
 }
 
 // Read only the command section, decide, then either refuse (nothing leaves
@@ -73,27 +188,24 @@ function gate(req, res, next) {
     req.removeListener("data", onData)
     req.removeListener("end", onEnd)
   }
-  const refuse = (why) => {
+  const reject = (why) => {
     settle()
-    console.log(`${new Date().toISOString()} DENIED ${req.url} (${why})`)
-    if (!res.headersSent) res.writeHead(403, { "content-type": "text/plain" })
-    res.end(`push-bridge: ${why}\n`)
-    req.resume() // drain whatever else the client keeps sending
+    refuse(req, res, why)
   }
   const onData = (chunk) => {
     if (settled) return
     buf = Buffer.concat([buf, chunk])
-    if (buf.length > MAX_CMDS) return refuse(`command section over ${MAX_CMDS} bytes`)
+    if (buf.length > MAX_CMDS) return reject(`command section over ${MAX_CMDS} bytes`)
     const refs = parseCommands(buf)
     if (refs === null) return // need more bytes
     settle()
-    if (refs === false) return refuse("unparseable command section")
+    if (refs === false) return reject("unparseable command section")
     const hit = refs.find(denyRef)
-    if (hit) return refuse(`DENY_REFS matched ${hit}`)
+    if (hit) return reject(`denyRefs matched ${hit}`)
     next(buf)
   }
   const onEnd = () => {
-    if (!settled) refuse("no command section")
+    if (!settled) reject("no command section")
   }
   req.on("data", onData)
   req.on("end", onEnd)
@@ -149,6 +261,15 @@ if (process.argv.includes("--selftest")) {
   }
   eq(parseCommands(Buffer.concat([pkt(`${oid1} ${oid2} refs/heads/main\n`), flush])),
     ["refs/heads/main"], "v0 create")
+  // real git wire form: refname terminated by NUL (+ capability list), no \n
+  eq(parseCommands(Buffer.concat([
+      pkt(`${oid1} ${oid2} refs/heads/main\0`),
+      flush])),
+    ["refs/heads/main"], "v0 NUL-terminated refname (real git)")
+  eq(parseCommands(Buffer.concat([
+      pkt(`${oid1} ${oid2} refs/heads/main\0report-status side-band-64k\n`),
+      flush])),
+    ["refs/heads/main"], "v0 NUL + capability list stripped")
   eq(parseCommands(pkt(`${oid1} ${oid2} refs/heads/main report-status-v2\n`)), null,
     "incomplete until flush")
   eq(parseCommands(Buffer.concat([
@@ -158,16 +279,58 @@ if (process.argv.includes("--selftest")) {
     ["refs/heads/a", "refs/heads/main"], "two updates")
   eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\n"), flush])),
     ["refs/heads/main"], "refname= form")
-  eq(parseCommands(Buffer.concat([pkt(`${oid1} ${oid2} refs/heads/main\u0000 report-status side-band-64k\n`), flush])),
-    ["refs/heads/main"], "v0 create with a capability list")
   eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\u0000 report-status\n"), flush])),
     ["refs/heads/main"], "refname= with a capability list")
   eq(parseCommands(Buffer.from("zzzz")), false, "malformed header")
   eq(parseCommands(pkt("garbage\n")), null, "non-pkt garbage without flush")
-  const d = makeDenier("refs/heads/main, refs/heads/release-*")
+  const d = makeDenier(["refs/heads/main", "refs/heads/release-*"])
   eq([d("refs/heads/main"), d("refs/heads/main2"), d("refs/heads/release-1"), d("refs/heads/feature")],
     [true, false, true, false], "denier exact + glob")
-  eq(makeDenier("")("refs/heads/main"), false, "empty spec = off")
+  eq(makeDenier([])("refs/heads/main"), false, "empty list = off")
+  // rules: fail closed on anything unusable
+  const rr = (cfg) => { try { return parseRules(cfg) } catch (e) { return e } }
+  eq(rr(null) instanceof Error, true, "null rules fail closed")
+  eq(rr({}) instanceof Error, true, "missing serve fails closed")
+  eq(rr({ serve: [] }) instanceof Error, true, "empty serve fails closed")
+  eq(rr({ serve: "push" }) instanceof Error, true, "non-array serve fails closed")
+  eq(rr({ serve: ["clone"] }) instanceof Error, true, "unknown op fails closed")
+  eq(rr({ serve: ["push"], scope: "acme" }) instanceof Error, true, "non-array scope fails closed")
+  eq(rr({ serve: ["push"], scope: [42] }) instanceof Error, true, "non-string scope entry fails closed")
+  const ok = parseRules({ serve: ["fetch", "push"] })
+  eq([...ok.serve].sort(), ["fetch", "push"], "both ops served")
+  eq(ok.scope("acme/lib"), true, "no scope key = all repos")
+  const scoped = parseRules({ serve: ["push"], scope: ["Acme", "acme/widgets"] })
+  eq([scoped.scope("acme/lib"), scoped.scope("acme/widgets"), scoped.scope("ACME/WIDGETS"),
+      scoped.scope("evil/lib"), scoped.scope("acme2/lib")],
+    [true, true, true, false, false], "scope owner + repo, case-insensitive, no prefix bleed")
+  const nested = parseRules({ serve: ["fetch"], scope: ["group/sub"] })
+  eq([nested.scope("group/sub/repo"), nested.scope("group/other")], [true, false], "nested group scope")
+  const none = parseRules({ serve: ["push"], scope: [] })
+  eq(none.scope("acme/lib"), false, "empty scope = deny-all")
+  eq(rr({ serve: ["push"], denyRefs: "refs/heads/main" }) instanceof Error, true, "non-array denyRefs fails closed")
+  eq(rr({ serve: ["push"], denyRefs: [""] }) instanceof Error, true, "blank denyRefs entry fails closed")
+  eq(parseRules({ serve: ["push"] }).deny, null, "no denyRefs = gate off")
+  eq(parseRules({ serve: ["push"], denyRefs: [] }).deny, null, "empty denyRefs = gate off")
+  eq(parseRules({ serve: ["push"], denyRefs: ["refs/heads/main"] }).deny("refs/heads/main"), true, "denyRefs from rules")
+  // classification: only git smart-HTTP endpoints naming a repo are served
+  eq(parseSmart("/o/r.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "o/r" }, "fetch advertisement")
+  eq(parseSmart("/o/r.git/info/refs?service=git-receive-pack"), { op: "push", repo: "o/r" }, "push advertisement")
+  eq(parseSmart("/o/r.git/git-upload-pack"), { op: "fetch", repo: "o/r" }, "fetch pack POST")
+  eq(parseSmart("/o/r.git/git-receive-pack"), { op: "push", repo: "o/r" }, "push pack POST")
+  eq(parseSmart("/o/r.git/info/refs"), null, "dumb info/refs refused")
+  eq(parseSmart("/o/r.git/HEAD"), null, "dumb HEAD refused")
+  eq(parseSmart("/o/r.git/info/lfs/objects/batch"), null, "LFS refused")
+  eq(parseSmart("/search?q=x"), null, "arbitrary path refused")
+  eq(parseSmart("/"), null, "root is not an endpoint (health answers it first)")
+  eq(parseSmart("//"), null, "invalid URL refused, not a crash")
+  eq(parseSmart("http://"), null, "empty-host absolute URL refused")
+  eq(parseSmart("/info/refs?service=git-upload-pack"), null, "no repo segment refused")
+  eq(parseSmart("/Owner/Repo.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "owner/repo" }, "repo path from URL")
+  eq(parseSmart("/g/sub/r.git/git-upload-pack"), { op: "fetch", repo: "g/sub/r" }, "nested repo path")
+  eq(parseSmart("/r/git-upload-pack"), { op: "fetch", repo: "r" }, ".git optional")
+  eq(normalize("/evil/..\\acme/r.git/git-upload-pack"), "/acme/r.git/git-upload-pack", "backslash normalized")
+  eq(normalize("/acme/x/%2e%2e/r.git/git-upload-pack?a=1"), "/acme/r.git/git-upload-pack?a=1", "dot segment + query")
+  eq(normalize("//"), null, "unparseable URL")
   console.log("selftest ok")
   process.exit(0)
 }
@@ -180,11 +343,26 @@ http.createServer((req, res) => {
     res.end("browser requests are not allowed")
     return
   }
-  if (DENY_SPEC && req.method === "POST" && req.url.split("?")[0].endsWith("/git-receive-pack")) {
+  // Health probe answered locally: `status` needs no rules, no upstream, no token.
+  if (req.method === "GET" && req.url.split("?")[0] === "/") {
+    res.writeHead(200, { "content-type": "text/plain" })
+    res.end(`push-bridge ok (${rulesDesc})\n`)
+    return
+  }
+  if (rulesError) return refuse(req, res, `rules unusable: ${rulesError}`)
+  // forward exactly what was validated: the parser normalizes `\` and dot segments, the forge may not
+  const norm = normalize(req.url)
+  if (!norm) return refuse(req, res, "not a git smart-HTTP endpoint")
+  req.url = norm
+  const g = parseSmart(req.url)
+  if (!g) return refuse(req, res, "not a git smart-HTTP endpoint")
+  if (!serve.has(g.op)) return refuse(req, res, `serve: ${g.op} not enabled`)
+  if (!scopeAllow(g.repo)) return refuse(req, res, `scope: ${g.repo} outside rules`)
+  if (denyRef && g.op === "push" && req.method === "POST") {
     gate(req, res, (buf) => forward(req, res, buf))
     return
   }
   forward(req, res)
 }).listen(PORT, "127.0.0.1", () => {
-  console.log(`push-bridge on 127.0.0.1:${PORT} -> https://${TARGET}/ ${DENY_SPEC ? `DENY_REFS=${DENY_SPEC}` : ""}`)
+  console.log(`push-bridge on 127.0.0.1:${PORT} -> https://${TARGET}/ ${rulesDesc}`)
 })

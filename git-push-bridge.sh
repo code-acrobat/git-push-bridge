@@ -5,9 +5,7 @@ SELF=git-push-bridge.mjs
 PORT=3721
 LOG=${XDG_STATE_HOME:-$HOME/.local/state}/git-push-bridge/git-push-bridge.log
 
-# match the proxy process only: argv[0] ends in `node` (mise shim execs the
-# real binary path), argv[1] is exactly this script; a shell running
-# `node --check git-push-bridge.mjs` or an editor mentioning the file never matches
+# argv[0] = node, argv[1] = this script, nothing else (`node --check x.mjs` must not match)
 pid() { pgrep -f "^(.*/)?node [^ ]*/git-push-bridge\.mjs$"; }
 
 case "${1:-}" in

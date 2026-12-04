@@ -10,8 +10,9 @@ link across instead of copying text.
 | path | what it is |
 |------|------------|
 | `git-push-bridge.mjs` | the bridge: node, zero dependencies, stdlib only |
+| `git-push-bridge.rules.json` | what is served, for which repos — template; installs to `~/.config/git-push-bridge/rules.json`, read once at startup, fail closed |
 | `git-push-bridge.sh` | `up` / `down` / `status`; `up` runs `~/.local/bin/git-push-bridge.mjs` |
-| `README.md` | user-facing docs (GitLab, systemd, sandboxes live there) |
+| `README.md` | user-facing docs (Rules, GitLab, systemd, sandboxes live there) |
 
 ## Install — run this for "install the github bridge"
 
@@ -19,12 +20,15 @@ link across instead of copying text.
 # 1. prereqs: node; gh logged in on the host (default TOKEN_CMD)
 gh auth status
 
-# 2. install + start + check
+# 2. install + start + check (rules go to ~/.config, binaries to ~/.local/bin)
+mkdir -p ~/.config/git-push-bridge
 cp git-push-bridge.mjs git-push-bridge.sh ~/.local/bin/
+cp git-push-bridge.rules.json ~/.config/git-push-bridge/rules.json
 git-push-bridge.sh up
 git-push-bridge.sh status        # expect: up (pid N), port 3721: 200
 
-# 3. wire the session (push only; fetch/clone stay direct, repo config untouched)
+# 3. wire the session (shipped rules serve push only -> pushInsteadOf;
+#    add "fetch" to serve? switch the key below to insteadOf, README "Rules")
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0='url.http://127.0.0.1:3721/.pushInsteadOf'
 export GIT_CONFIG_VALUE_0='https://github.com/'
@@ -34,6 +38,8 @@ export GIT_CONFIG_VALUE_0='https://github.com/'
 curl -s -o /dev/null -w '%{http_code}\n' \
   'http://127.0.0.1:3721/<owner>/<repo>.git/info/refs?service=git-receive-pack'
 # expect 200 via the bridge (the direct https://github.com URL answers 401)
+# 403 "rules unusable" / "serve: ..." / "scope: ..." = read curl http://127.0.0.1:3721/
+# for the reason; health probe always answers 200 locally
 
 # Nothing to register anywhere: this is not an MCP server, no config entry,
 # no tools — the client stays plain git pointed at loopback by the rewrite.
@@ -54,13 +60,27 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 - Token comes from `TOKEN_CMD` per request: never persisted, never logged,
   never handed to the client; the client's `Authorization` is stripped first.
 - Browser guard (`Origin` / `Sec-Fetch-Site` → 403) stays.
-- `pushInsteadOf`, not `insteadOf` — fetch and `ls-remote` must stay direct.
-- `DENY_REFS` gates only POST `.../git-receive-pack`, decides from the
+- Rules fail closed and load **once at startup** (edit → `down` + `up`):
+  missing file / malformed JSON / missing-or-empty `serve` / unknown op name
+  = every request 403 with the reason, before any token lookup. `scope`
+  absent = all repos; present (even `[]`) = active, `[]` = deny-all. Scope
+  gates fetch **and** push (user decision 2026-12-03).
+- The rewrite follows the rules: shipped `serve: ["push"]` documents
+  `pushInsteadOf`; serving `fetch` documents `insteadOf` — never flip one
+  without the other (README *Rules* owns the pairing).
+- Only git smart-HTTP endpoints naming a repo are proxied (`parseSmart` →
+  null = 403): dumb HTTP, LFS, API paths, an unparseable URL (`//` must
+  refuse, not crash the process) and a missing repo segment are refused,
+  the token never rides an arbitrary path. `GET /` is answered locally as the health probe (no upstream).
+- Rules `denyRefs` gates only POST `.../git-receive-pack`, decides from the
   command section **before** any token lookup or upstream contact, and
-  fails closed (oversized / unparsable = refuse). Default off.
+  fails closed (oversized / unparsable = refuse). Default off; applies on
+  top of an enabled, in-scope push.
 - `pid()` in the control script stays anchored on argv[1] (unanchored
-  matched shells running `node --check`).
-- No dependencies, no rules file, no config file — env knobs only.
+  matches shells running `node --check`).
+- No dependencies; one rules JSON at `~/.config/git-push-bridge/rules.json`
+  is the only config — env knobs are for `PORT` / `TARGET` / `TOKEN_CMD` /
+  `BASIC_USER` only.
 
 ## Verify before committing
 
@@ -72,8 +92,8 @@ bash -n git-push-bridge.sh
 
 ## House rules
 
-- No new dependencies, no speculative structure — one file doing the
-  minimum is the point.
+- No new dependencies, no speculative structure — the `.mjs` plus its
+  rules JSON doing the minimum is the point.
 - Keep personal and machine-specific paths out of the repo; grep the diff
   before committing.
 - Push only on explicit request.
