@@ -7,9 +7,9 @@
 // no usable rules = every request 403 before any token lookup (README "Rules").
 // Defaults = GitHub via `gh`; GitLab: TARGET=gitlab.com BASIC_USER=oauth2; Bitbucket DC: see README
 // and a TOKEN_CMD that prints the token (see README.md).
-// DENY_REFS='refs/heads/main' refuses pushes naming those refs with 403
-// before any token lookup or upstream contact (agents route through here,
-// humans don't — see README "Hardening").
+// rules `denyRefs` (e.g. ["refs/heads/main"]) refuses pushes naming those refs
+// with 403 before any token lookup or upstream contact (agents route through
+// here, humans don't — see README "Hardening").
 // ponytail: plain nohup start; promote to a systemd user unit if it must survive reboots.
 import http from "node:http"
 import https from "node:https"
@@ -22,7 +22,6 @@ const PORT = Number(process.env.PORT || 3721)
 const TARGET = process.env.TARGET || "github.com"
 const TOKEN_CMD = process.env.TOKEN_CMD || "gh auth token"
 const BASIC_USER = process.env.BASIC_USER || "x-access-token"
-const DENY_SPEC = process.env.DENY_REFS || ""
 const MAX_CMDS = 1 << 20 // command sections are tiny; 1 MB of one is an attack, not a push
 const HOP = new Set([
   "connection",
@@ -35,12 +34,10 @@ const HOP = new Set([
 
 const token = () => execSync(TOKEN_CMD, { encoding: "utf8" }).trim()
 
-// exact names or `*`-prefix globs, comma/space separated; empty spec = never matches
-function makeDenier(spec) {
-  const pats = spec.split(/[\s,]+/).filter(Boolean)
+// exact ref names or `*`-suffix globs; empty list = never matches
+function makeDenier(pats) {
   return (ref) => pats.some((p) => (p.endsWith("*") ? ref.startsWith(p.slice(0, -1)) : ref === p))
 }
-const denyRef = makeDenier(DENY_SPEC)
 
 // Rules file: which operations are served, for which repos. Read once at
 // start (edit the file, then down + up). Anything unusable = every request
@@ -70,7 +67,19 @@ function parseRules(cfg) {
     }
     desc = `scope ${entries.join(",") || "deny-all"}`
   }
-  return { serve, scope, desc }
+  let deny = null
+  if (cfg.denyRefs !== undefined) {
+    if (!Array.isArray(cfg.denyRefs))
+      throw new Error('"denyRefs" must be an array of ref names (exact or "refs/heads/x*")')
+    for (const e of cfg.denyRefs)
+      if (typeof e !== "string" || !e.trim())
+        throw new Error(`bad denyRefs entry ${JSON.stringify(e)} (need a ref name)`)
+    if (cfg.denyRefs.length) {
+      deny = makeDenier(cfg.denyRefs.map((e) => e.trim()))
+      desc += `, denyRefs ${cfg.denyRefs.join(",")}`
+    }
+  }
+  return { serve, scope, deny, desc }
 }
 
 // Canonical path+query, or null when the URL does not parse. parseSmart and
@@ -118,12 +127,14 @@ function parseSmart(url) {
 const RULES_FILE = join(homedir(), ".config", "git-push-bridge", "rules.json")
 let serve = new Set()
 let scopeAllow = () => false
+let denyRef = null // set when the rules list denyRefs
 let rulesDesc = ""
 let rulesError = null
 try {
   const r = parseRules(JSON.parse(readFileSync(RULES_FILE, "utf8")))
   serve = r.serve
   scopeAllow = r.scope
+  denyRef = r.deny
   rulesDesc = `serve ${[...serve].join("+")}, ${r.desc}`
 } catch (e) {
   rulesError = e.code === "ENOENT" ? `missing ${RULES_FILE}` : e.message
@@ -134,7 +145,7 @@ try {
 // null while more bytes are needed, false if malformed (caller fails closed).
 // v0 form `<old> SP <new> SP <refname>` — real git terminates the refname
 // with NUL + capability list (`refs/heads/main\x00report-status`), cut at the
-// NUL before matching or DENY_REFS exact matches silently miss (fail-open).
+// NUL before matching or denyRefs exact matches silently miss (fail-open).
 // `refname=` also parsed.
 function parseCommands(buf) {
   const refs = []
@@ -160,6 +171,13 @@ function parseCommands(buf) {
   return null
 }
 
+function refuse(req, res, why) {
+  console.log(`${new Date().toISOString()} DENIED ${req.url} (${why})`)
+  if (!res.headersSent) res.writeHead(403, { "content-type": "text/plain" })
+  res.end(`push-bridge: ${why}\n`)
+  req.resume() // drain whatever else the client keeps sending
+}
+
 // Read only the command section, decide, then either refuse (nothing leaves
 // this process) or hand the buffered prefix + the rest of the stream to forward().
 function gate(req, res, next) {
@@ -170,27 +188,24 @@ function gate(req, res, next) {
     req.removeListener("data", onData)
     req.removeListener("end", onEnd)
   }
-  const refuse = (why) => {
+  const reject = (why) => {
     settle()
-    console.log(`${new Date().toISOString()} DENIED ${req.url} (${why})`)
-    if (!res.headersSent) res.writeHead(403, { "content-type": "text/plain" })
-    res.end(`push-bridge: ${why}\n`)
-    req.resume() // drain whatever else the client keeps sending
+    refuse(req, res, why)
   }
   const onData = (chunk) => {
     if (settled) return
     buf = Buffer.concat([buf, chunk])
-    if (buf.length > MAX_CMDS) return refuse(`command section over ${MAX_CMDS} bytes`)
+    if (buf.length > MAX_CMDS) return reject(`command section over ${MAX_CMDS} bytes`)
     const refs = parseCommands(buf)
     if (refs === null) return // need more bytes
     settle()
-    if (refs === false) return refuse("unparseable command section")
+    if (refs === false) return reject("unparseable command section")
     const hit = refs.find(denyRef)
-    if (hit) return refuse(`DENY_REFS matched ${hit}`)
+    if (hit) return reject(`denyRefs matched ${hit}`)
     next(buf)
   }
   const onEnd = () => {
-    if (!settled) refuse("no command section")
+    if (!settled) reject("no command section")
   }
   req.on("data", onData)
   req.on("end", onEnd)
@@ -268,10 +283,10 @@ if (process.argv.includes("--selftest")) {
     ["refs/heads/main"], "refname= with a capability list")
   eq(parseCommands(Buffer.from("zzzz")), false, "malformed header")
   eq(parseCommands(pkt("garbage\n")), null, "non-pkt garbage without flush")
-  const d = makeDenier("refs/heads/main, refs/heads/release-*")
+  const d = makeDenier(["refs/heads/main", "refs/heads/release-*"])
   eq([d("refs/heads/main"), d("refs/heads/main2"), d("refs/heads/release-1"), d("refs/heads/feature")],
     [true, false, true, false], "denier exact + glob")
-  eq(makeDenier("")("refs/heads/main"), false, "empty spec = off")
+  eq(makeDenier([])("refs/heads/main"), false, "empty list = off")
   // rules: fail closed on anything unusable
   const rr = (cfg) => { try { return parseRules(cfg) } catch (e) { return e } }
   eq(rr(null) instanceof Error, true, "null rules fail closed")
@@ -292,6 +307,11 @@ if (process.argv.includes("--selftest")) {
   eq([nested.scope("group/sub/repo"), nested.scope("group/other")], [true, false], "nested group scope")
   const none = parseRules({ serve: ["push"], scope: [] })
   eq(none.scope("acme/lib"), false, "empty scope = deny-all")
+  eq(rr({ serve: ["push"], denyRefs: "refs/heads/main" }) instanceof Error, true, "non-array denyRefs fails closed")
+  eq(rr({ serve: ["push"], denyRefs: [""] }) instanceof Error, true, "blank denyRefs entry fails closed")
+  eq(parseRules({ serve: ["push"] }).deny, null, "no denyRefs = gate off")
+  eq(parseRules({ serve: ["push"], denyRefs: [] }).deny, null, "empty denyRefs = gate off")
+  eq(parseRules({ serve: ["push"], denyRefs: ["refs/heads/main"] }).deny("refs/heads/main"), true, "denyRefs from rules")
   // classification: only git smart-HTTP endpoints naming a repo are served
   eq(parseSmart("/o/r.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "o/r" }, "fetch advertisement")
   eq(parseSmart("/o/r.git/info/refs?service=git-receive-pack"), { op: "push", repo: "o/r" }, "push advertisement")
@@ -323,32 +343,26 @@ http.createServer((req, res) => {
     res.end("browser requests are not allowed")
     return
   }
-  const refuse = (why) => {
-    console.log(`${new Date().toISOString()} DENIED ${req.url} (${why})`)
-    if (!res.headersSent) res.writeHead(403, { "content-type": "text/plain" })
-    res.end(`push-bridge: ${why}\n`)
-    req.resume() // drain whatever else the client keeps sending
-  }
   // Health probe answered locally: `status` needs no rules, no upstream, no token.
   if (req.method === "GET" && req.url.split("?")[0] === "/") {
     res.writeHead(200, { "content-type": "text/plain" })
     res.end(`push-bridge ok (${rulesDesc})\n`)
     return
   }
-  if (rulesError) return refuse(`rules unusable: ${rulesError}`)
+  if (rulesError) return refuse(req, res, `rules unusable: ${rulesError}`)
   // forward exactly what was validated: the parser normalizes `\` and dot segments, the forge may not
   const norm = normalize(req.url)
-  if (!norm) return refuse("not a git smart-HTTP endpoint")
+  if (!norm) return refuse(req, res, "not a git smart-HTTP endpoint")
   req.url = norm
   const g = parseSmart(req.url)
-  if (!g) return refuse("not a git smart-HTTP endpoint")
-  if (!serve.has(g.op)) return refuse(`serve: ${g.op} not enabled`)
-  if (!scopeAllow(g.repo)) return refuse(`scope: ${g.repo} outside rules`)
-  if (DENY_SPEC && g.op === "push" && req.method === "POST") {
+  if (!g) return refuse(req, res, "not a git smart-HTTP endpoint")
+  if (!serve.has(g.op)) return refuse(req, res, `serve: ${g.op} not enabled`)
+  if (!scopeAllow(g.repo)) return refuse(req, res, `scope: ${g.repo} outside rules`)
+  if (denyRef && g.op === "push" && req.method === "POST") {
     gate(req, res, (buf) => forward(req, res, buf))
     return
   }
   forward(req, res)
 }).listen(PORT, "127.0.0.1", () => {
-  console.log(`push-bridge on 127.0.0.1:${PORT} -> https://${TARGET}/ ${rulesDesc}${DENY_SPEC ? ` DENY_REFS=${DENY_SPEC}` : ""}`)
+  console.log(`push-bridge on 127.0.0.1:${PORT} -> https://${TARGET}/ ${rulesDesc}`)
 })

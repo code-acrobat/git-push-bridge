@@ -100,6 +100,7 @@ token is fetched. Users explicitly enable what they want.
 | key | values | meaning |
 |-----|--------|---------|
 | `serve` | `"fetch"`, `"push"` (at least one) | which operations the bridge answers. `fetch` = every read — clone, fetch, pull, `ls-remote` are one wire operation (`git-upload-pack`). `push` = `git-receive-pack`. Unknown names refuse the whole file (a typo must not silently widen or narrow access). |
+| `denyRefs` | array of ref names (optional) | refuse pushes naming these refs. Exact name or `*`-suffix glob. Omit or `[]` = off. |
 | `scope` | array of `owner` or `owner/repo` | which repos may be touched — **both directions**. Omit the key entirely for all repos; `[]` is deny-all (a truncated list denies instead of unscoping). Matching is case-insensitive, prefix-boundary: `my-org` covers every repo (and GitLab subgroup) under it, `my-org/widgets` is exactly that repo. |
 
 Shipped default is `{"serve": ["push"]}`: today's behavior, reads stay off
@@ -111,8 +112,8 @@ Anything that is not a git smart-HTTP endpoint naming a repo (dumb HTTP,
 LFS, API paths, `/search`, an unparseable URL) is refused outright: the
 token never rides an arbitrary path on the forge host. `GET /` is answered locally — that is the health probe
 `git-push-bridge.sh status` uses; it needs no rules and touches no upstream.
-`DENY_REFS` (env) is orthogonal and still applies on top: ref-level push
-gating inside an enabled, in-scope push.
+`denyRefs` (rules key) is ref-level push gating inside an enabled, in-scope
+push — see *Hardening*.
 
 ### Optional: systemd user unit
 
@@ -252,7 +253,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 Notes: the bridge dials `TARGET` on **443** — a DC on another HTTPS port needs
 that line changed in `git-push-bridge.mjs`. A private CA is the usual
 `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. `BASIC_USER` must be a real username the
-token belongs to; a generic name is rejected. Keep `DENY_REFS` on for the
+token belongs to; a generic name is rejected. Keep `denyRefs` set for the
 default branches, as with the other forges.
 
 ## Knobs
@@ -263,7 +264,6 @@ default branches, as with the other forges.
 | `TARGET`   | `github.com`    | forge host, TLS terminated there         |
 | `TOKEN_CMD`| `gh auth token` | any command printing the token           |
 | `BASIC_USER`| `x-access-token`| username half of the Basic header        |
-| `DENY_REFS` | *(off)*         | refs to refuse pushes to (see *Hardening*) |
 
 `git-push-bridge.sh` pins `PORT=3721` for its own instance — ambient env can't
 move the port the rewrite points at.
@@ -339,14 +339,19 @@ Ships **off** — a hobby setup wants pushes to `main` to just work. One knob
 flips it, e.g. when the corporate hat goes on:
 
 ```sh
-export DENY_REFS='refs/heads/main'   # in the environment `up` runs in
+# ~/.config/git-push-bridge/rules.json
+{ "serve": ["push"], "denyRefs": ["refs/heads/main"] }
+```
+
+```sh
 git-push-bridge.sh down && git-push-bridge.sh up   # restart picks it up
 ```
 
 The gate parses only the command section of a push request, refuses a
 listed ref with `403` *before* the token is fetched, and fails closed
 (oversized or unparsable = refuse); everything else streams through
-unchanged. Entries are exact ref names, comma/space separated.
+unchanged. Entries are exact ref names or `*`-suffix globs
+(`refs/heads/release-*`); a malformed `denyRefs` refuses the whole rules file.
 
 Scope of the gate: pushes that **route through the bridge** — i.e. the
 agent's session. A human pushing straight at the forge never crosses the

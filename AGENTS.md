@@ -72,15 +72,15 @@ curl -s -o /dev/null -w '%{http_code}\n' \
   null = 403): dumb HTTP, LFS, API paths, an unparseable URL (`//` must
   refuse, not crash the process) and a missing repo segment are refused,
   the token never rides an arbitrary path. `GET /` is answered locally as the health probe (no upstream).
-- `DENY_REFS` gates only POST `.../git-receive-pack`, decides from the
+- Rules `denyRefs` gates only POST `.../git-receive-pack`, decides from the
   command section **before** any token lookup or upstream contact, and
   fails closed (oversized / unparsable = refuse). Default off; applies on
   top of an enabled, in-scope push.
 - `pid()` in the control script stays anchored on argv[1] (unanchored
-  matched shells running `node --check`).
+  matches shells running `node --check`).
 - No dependencies; one rules JSON at `~/.config/git-push-bridge/rules.json`
   is the only config — env knobs are for `PORT` / `TARGET` / `TOKEN_CMD` /
-  `BASIC_USER` / `DENY_REFS` only.
+  `BASIC_USER` only.
 
 ## Verify before committing
 
