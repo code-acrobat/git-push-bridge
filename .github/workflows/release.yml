@@ -1,0 +1,32 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: checks
+        run: |
+          node --check git-push-bridge.mjs
+          node git-push-bridge.mjs --selftest
+          bash -n git-push-bridge.sh
+          node -e 'JSON.parse(require("fs").readFileSync("git-push-bridge.rules.json"));console.log("rules template valid")'
+      - name: checksums
+        run: sha256sum git-push-bridge.mjs git-push-bridge.sh git-push-bridge.rules.json CHANGELOG.md > SHA256SUMS
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          notes="$(awk -v h="## [$ver]" 'index($0, h) == 1 { f = 1; next } f && /^## / { exit } f' CHANGELOG.md)"
+          args=(--title "$GITHUB_REF_NAME")
+          if [ -n "$notes" ]; then args+=(--notes "$notes"); else args+=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" \
+            git-push-bridge.mjs git-push-bridge.sh git-push-bridge.rules.json CHANGELOG.md SHA256SUMS

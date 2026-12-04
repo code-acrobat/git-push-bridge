@@ -12,6 +12,7 @@ link across instead of copying text.
 | `git-push-bridge.mjs` | the bridge: node, zero dependencies, stdlib only |
 | `git-push-bridge.rules.json` | what is served, for which repos — template; installs to `~/.config/git-push-bridge/rules.json`, read once at startup, fail closed |
 | `git-push-bridge.sh` | `up` / `down` / `status`; `up` runs `~/.local/bin/git-push-bridge.mjs` |
+| `CHANGELOG.md` | release notes source; the release workflow publishes the section matching the pushed tag |
 | `README.md` | user-facing docs (Rules, GitLab, systemd, sandboxes live there) |
 
 ## Install — run this for "install the github bridge"
@@ -73,9 +74,10 @@ curl -s -o /dev/null -w '%{http_code}\n' \
   refuse, not crash the process) and a missing repo segment are refused,
   the token never rides an arbitrary path. `GET /` is answered locally as the health probe (no upstream).
 - Rules `denyRefs` gates only POST `.../git-receive-pack`, decides from the
-  command section **before** any token lookup or upstream contact, and
-  fails closed (oversized / unparsable = refuse). Default off; applies on
-  top of an enabled, in-scope push.
+  command section **before** any token lookup or upstream contact, and fails
+  closed (oversized / unparsable = refuse). Shipped on: the template refuses
+  `refs/heads/main` and `refs/heads/master`; it applies on top of an enabled,
+  in-scope push.
 - `pid()` in the control script stays anchored on argv[1] (unanchored
   matches shells running `node --check`).
 - `HOST` defaults to `127.0.0.1`. A non-loopback bind exposes an

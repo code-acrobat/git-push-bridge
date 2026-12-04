@@ -18,3 +18,4 @@ jobs:
           node --check git-push-bridge.mjs
           node git-push-bridge.mjs --selftest
           bash -n git-push-bridge.sh
+          node -e 'JSON.parse(require("fs").readFileSync("git-push-bridge.rules.json"));console.log("rules template valid")'
