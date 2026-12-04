@@ -7,6 +7,8 @@ change the rules file shape in a breaking way.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
 ### Fixed
 
 - Requests for a repo URL without `.git` are forwarded with `.git`. GitLab
