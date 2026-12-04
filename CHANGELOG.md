@@ -7,6 +7,8 @@ change the rules file shape in a breaking way.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
 ### Fixed
 
 - Repo paths containing `%` are refused, so a percent-encoded `..%2F` cannot
