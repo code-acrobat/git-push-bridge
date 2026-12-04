@@ -1,3 +1,4 @@
 {
-  "serve": ["push"]
+  "serve": ["push"],
+  "denyRefs": ["refs/heads/main", "refs/heads/master"]
 }

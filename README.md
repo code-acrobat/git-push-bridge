@@ -82,6 +82,29 @@ The rules file lives at `~/.config/git-push-bridge/rules.json` (the one
 config path the bridge reads); a missing file fails closed — every request
 `403`, reason in the log and in `curl http://127.0.0.1:3721/`.
 
+## Releases and vendoring
+
+Tagged releases (`v0.1.0`, …) publish exactly what a vendored copy needs, each
+release carrying its own changelog section:
+
+| asset | what it is |
+|---|---|
+| `git-push-bridge.mjs` | the bridge |
+| `git-push-bridge.sh` | `up` / `down` / `status` |
+| `git-push-bridge.rules.json` | rules template for `~/.config/git-push-bridge/rules.json` |
+| `CHANGELOG.md` | what changed in that release |
+| `SHA256SUMS` | verify with `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`) |
+
+Vendoring means: pin a tag, copy the three runtime files, check the checksums,
+and keep the tag name next to the copy — `status` shows the rules in force but
+has no version string of its own, so the tag you wrote down is the version you
+run. Upgrading is the same three files, then `down` + `up` (the rules file is
+read at startup).
+
+`main` stays yours: the forge still takes a direct push from a human (no pull
+request required) and only blocks force-pushes and deletion; agent sessions are
+stopped one layer earlier by the shipped `denyRefs`.
+
 ## Rules: what is served
 
 `~/.config/git-push-bridge/rules.json`. Read **once at startup** —
@@ -361,14 +384,16 @@ This is a few files of PoC plumbing, not a hardened product:
   in the outbound `Authorization` header, never logged, never returned.
 - No audits, no authz tests. Keep the port on loopback, or firewall it (*Binding*).
 
-## Hardening: protect `main` (optional)
+## Hardening: `main` stays human
 
-Ships **off** — a hobby setup wants pushes to `main` to just work. One knob
-flips it, e.g. when the corporate hat goes on:
+The shipped rules refuse pushes to `refs/heads/main` and `refs/heads/master`,
+so an agent session can never move a default branch — while a human pushing
+straight at the forge is unaffected. Adjust it in
+`~/.config/git-push-bridge/rules.json`:
 
 ```sh
-# ~/.config/git-push-bridge/rules.json
-{ "serve": ["push"], "denyRefs": ["refs/heads/main"] }
+{ "serve": ["push"], "denyRefs": [] }                        # let agents push main again
+{ "serve": ["push"], "denyRefs": ["refs/heads/main", "refs/heads/release-*"] }
 ```
 
 ```sh
