@@ -140,7 +140,7 @@ function parseSmart(url) {
   for (const s of ["/info/refs", "/git-upload-pack", "/git-receive-pack"])
     if (repo.endsWith(s)) repo = repo.slice(0, -s.length)
   repo = repo.replace(/^\/+/, "").replace(/\.git$/, "").toLowerCase()
-  return repo ? { op, repo } : null
+  return repo && !repo.includes("%") ? { op, repo } : null
 }
 
 const RULES_FILE = process.env.RULES_FILE || join(homedir(), ".config", "git-push-bridge", "rules.json")
@@ -347,6 +347,7 @@ if (process.argv.includes("--selftest")) {
   eq(parseSmart("/Owner/Repo.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "owner/repo" }, "repo path from URL")
   eq(parseSmart("/g/sub/r.git/git-upload-pack"), { op: "fetch", repo: "g/sub/r" }, "nested repo path")
   eq(parseSmart("/r/git-upload-pack"), { op: "fetch", repo: "r" }, ".git optional")
+  eq(parseSmart("/acme/..%2Fother/r.git/git-upload-pack"), null, "percent-encoded repo path refused")
   eq(normalize("/evil/..\\acme/r.git/git-upload-pack"), "/acme/r.git/git-upload-pack", "backslash normalized")
   eq(normalize("/acme/x/%2e%2e/r.git/git-upload-pack?a=1"), "/acme/r.git/git-upload-pack?a=1", "dot segment + query")
   eq(normalize("//"), null, "unparseable URL")
