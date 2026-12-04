@@ -264,6 +264,9 @@ default branches, as with the other forges.
 | `TARGET`   | `github.com`    | forge host, TLS terminated there         |
 | `TOKEN_CMD`| `gh auth token` | any command printing the token           |
 | `BASIC_USER`| `x-access-token`| username half of the Basic header        |
+| `AUTH_TOKEN`| *(off)*        | shared secret clients must send as `Authorization: Bearer`; required when `HOST` is not loopback |
+| `HOST`     | `127.0.0.1`     | bind address; non-loopback needs a firewall (see *Binding*) |
+| `RULES_FILE`| `~/.config/git-push-bridge/rules.json` | rules file path (container: mount one file, no home dir needed) |
 
 `git-push-bridge.sh` pins `PORT=3721` for its own instance — ambient env can't
 move the port the rewrite points at.
@@ -315,13 +318,38 @@ export GIT_CONFIG_VALUE_0='https://github.com/'
 Any other sandboxed setup needs the same two things: outbound access to
 `127.0.0.1:3721` and the rewrite passed via environment.
 
+## Binding: `HOST` and the firewall
+
+The listener is **loopback-only by default**. `HOST` (e.g. `0.0.0.0` in a
+container sidecar so other containers can reach it) removes that protection,
+and the bridge has no authentication of its own: anyone who can reach the
+port gets whatever the rules serve, with the token injected. **A non-loopback
+bind therefore requires a firewall / network change** that limits who can
+connect — in compose, put the bridge on a network only the intended client
+(or its egress proxy) shares and publish no host port; on a host, allow only
+the specific source and block the port elsewhere. The browser guard and
+`scope` rules are not a substitute for network-level access control.
+
+Defence in depth: set `AUTH_TOKEN` and the bridge answers only requests
+carrying `Authorization: Bearer <token>` (constant-time compare; `GET /`
+health stays open; wrong or missing = 403, not 401, so git fails instead of
+prompting). With a non-loopback `HOST` the bridge **refuses to start**
+without it. The agent can read this token, so it stops other callers on the
+network or host, not the client itself. Hand it to git via the environment:
+
+```sh
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_1='http.http://<bridge-host>:3721/.extraHeader'
+export GIT_CONFIG_VALUE_1="Authorization: Bearer $AUTH_TOKEN"
+```
+
 ## Security notes (honest)
 
 This is a few files of PoC plumbing, not a hardened product:
 
 - **The listener is unauthenticated.** Anything that can reach
   `127.0.0.1:3721` can request whatever the rules serve. The mitigations
-  are loopback binding, the browser guard, the `serve` / `scope` rules (a
+  are loopback binding (default; a non-loopback `HOST` needs a firewall, see *Binding*), the browser guard, the `serve` / `scope` rules (a
   truncated or broken config refuses instead of widening), and the sandbox
   port grant — there is still no per-caller check inside the bridge: one
   loopback client is as good as another.
@@ -331,7 +359,7 @@ This is a few files of PoC plumbing, not a hardened product:
   in the bridge.
 - Token handling is the one hardened part: fetched per request, lives only
   in the outbound `Authorization` header, never logged, never returned.
-- No audits, no authz tests. Keep the port on loopback.
+- No audits, no authz tests. Keep the port on loopback, or firewall it (*Binding*).
 
 ## Hardening: protect `main` (optional)
 

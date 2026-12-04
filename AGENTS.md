@@ -78,9 +78,14 @@ curl -s -o /dev/null -w '%{http_code}\n' \
   top of an enabled, in-scope push.
 - `pid()` in the control script stays anchored on argv[1] (unanchored
   matches shells running `node --check`).
+- `HOST` defaults to `127.0.0.1`. A non-loopback bind exposes an
+  unauthenticated listener: any change or doc that sets one must also state
+  the required firewall / network restriction (README *Binding*).
+  A non-loopback `HOST` without `AUTH_TOKEN` must refuse to start; the
+  Bearer check answers 403 (never 401: git would prompt) and never logs the token.
 - No dependencies; one rules JSON at `~/.config/git-push-bridge/rules.json`
   is the only config — env knobs are for `PORT` / `TARGET` / `TOKEN_CMD` /
-  `BASIC_USER` only.
+  `BASIC_USER` / `RULES_FILE` / `HOST` / `AUTH_TOKEN` only.
 
 ## Verify before committing
 
