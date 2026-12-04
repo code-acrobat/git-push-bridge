@@ -37,7 +37,7 @@ const HOP = new Set([
 
 // Non-loopback bind without client auth = open credential relay: refuse to start.
 function bindError(host, authToken) {
-  return authToken || /^(127\.|::1$|localhost$)/.test(host)
+  return authToken || /^(127(\.\d{1,3}){3}|::1|localhost)$/.test(host)
     ? null
     : `HOST=${host} is not loopback: set AUTH_TOKEN (README "Binding")`
 }
@@ -354,8 +354,8 @@ if (process.argv.includes("--selftest")) {
       bearerOk(undefined, "s3cret"), bearerOk("Basic s3cret", "s3cret")],
     [true, false, true, false, false], "bearer: open without token, exact match with")
   eq([bindError("127.0.0.1", ""), bindError("::1", ""), bindError("0.0.0.0", "") !== null,
-      bindError("0.0.0.0", "t"), bindError("10.0.0.5", "") !== null],
-    [null, null, true, null, true], "non-loopback bind needs AUTH_TOKEN")
+      bindError("0.0.0.0", "t"), bindError("10.0.0.5", "") !== null, bindError("127.evil.example.com", "") !== null],
+    [null, null, true, null, true, true], "non-loopback bind needs AUTH_TOKEN")
   console.log("selftest ok")
   process.exit(0)
 }
