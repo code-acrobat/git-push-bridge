@@ -112,6 +112,13 @@ function normalize(url) {
   }
 }
 
+// GitLab answers `/o/r/info/refs` with a 301 to `/o/r.git/info/refs`; git then
+// follows it straight to the forge, past the bridge and without the token.
+// Forward the `.git` form so the redirect never happens.
+function withGitSuffix(url) {
+  return url.replace(/^([^?]*?)(\.git)?(\/(?:info\/refs|git-upload-pack|git-receive-pack))(?=\?|$)/, "$1.git$3")
+}
+
 // A git smart-HTTP request: {op, repo} for a fetch/push endpoint naming a
 // repo, null otherwise (dumb HTTP, LFS, API paths, no repo segment, or a
 // URL the parser rejects - e.g. `//`, which would otherwise throw and kill
@@ -348,6 +355,9 @@ if (process.argv.includes("--selftest")) {
   eq(parseSmart("/g/sub/r.git/git-upload-pack"), { op: "fetch", repo: "g/sub/r" }, "nested repo path")
   eq(parseSmart("/r/git-upload-pack"), { op: "fetch", repo: "r" }, ".git optional")
   eq(parseSmart("/acme/..%2Fother/r.git/git-upload-pack"), null, "percent-encoded repo path refused")
+  eq(withGitSuffix("/o/r/info/refs?service=git-upload-pack"), "/o/r.git/info/refs?service=git-upload-pack", ".git added to advertisement")
+  eq(withGitSuffix("/g/sub/r/git-receive-pack"), "/g/sub/r.git/git-receive-pack", ".git added to pack POST")
+  eq(withGitSuffix("/o/r.git/git-upload-pack"), "/o/r.git/git-upload-pack", ".git form untouched")
   eq(normalize("/evil/..\\acme/r.git/git-upload-pack"), "/acme/r.git/git-upload-pack", "backslash normalized")
   eq(normalize("/acme/x/%2e%2e/r.git/git-upload-pack?a=1"), "/acme/r.git/git-upload-pack?a=1", "dot segment + query")
   eq(normalize("//"), null, "unparseable URL")
@@ -392,6 +402,7 @@ http.createServer((req, res) => {
   if (!g) return refuse(req, res, "not a git smart-HTTP endpoint")
   if (!serve.has(g.op)) return refuse(req, res, `serve: ${g.op} not enabled`)
   if (!scopeAllow(g.repo)) return refuse(req, res, `scope: ${g.repo} outside rules`)
+  req.url = withGitSuffix(req.url)
   if (denyRef && g.op === "push" && req.method === "POST") {
     gate(req, res, (buf) => forward(req, res, buf))
     return

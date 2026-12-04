@@ -7,6 +7,13 @@ change the rules file shape in a breaking way.
 
 ## [Unreleased]
 
+### Fixed
+
+- Requests for a repo URL without `.git` are forwarded with `.git`. GitLab
+  answers the bare form with a 301 that git follows straight to the forge,
+  bypassing the bridge, so `git clone https://gitlab.com/g/r` failed with
+  "Access denied" while `.../r.git` worked.
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed
