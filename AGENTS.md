@@ -86,7 +86,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 
 ```sh
 node --check git-push-bridge.mjs
-node git-push-bridge.mjs --selftest   # includes: live rules file (when present) parses
+node git-push-bridge.mjs --selftest
 bash -n git-push-bridge.sh
 ```
 

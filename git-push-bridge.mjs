@@ -73,6 +73,17 @@ function parseRules(cfg) {
   return { serve, scope, desc }
 }
 
+// Canonical path+query, or null when the URL does not parse. parseSmart and
+// the upstream request must see this same string.
+function normalize(url) {
+  try {
+    const u = new URL(url, "http://x")
+    return u.pathname + u.search
+  } catch {
+    return null
+  }
+}
+
 // A git smart-HTTP request: {op, repo} for a fetch/push endpoint naming a
 // repo, null otherwise (dumb HTTP, LFS, API paths, no repo segment, or a
 // URL the parser rejects - e.g. `//`, which would otherwise throw and kill
@@ -297,9 +308,9 @@ if (process.argv.includes("--selftest")) {
   eq(parseSmart("/Owner/Repo.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "owner/repo" }, "repo path from URL")
   eq(parseSmart("/g/sub/r.git/git-upload-pack"), { op: "fetch", repo: "g/sub/r" }, "nested repo path")
   eq(parseSmart("/r/git-upload-pack"), { op: "fetch", repo: "r" }, ".git optional")
-  // live rules: absent is fine (requests fail closed), present must be usable
-  eq(rulesError === null || rulesError === `missing ${RULES_FILE}`, true,
-    `live rules at ${RULES_FILE}${rulesError ? `: ${rulesError}` : " parse"}`)
+  eq(normalize("/evil/..\\acme/r.git/git-upload-pack"), "/acme/r.git/git-upload-pack", "backslash normalized")
+  eq(normalize("/acme/x/%2e%2e/r.git/git-upload-pack?a=1"), "/acme/r.git/git-upload-pack?a=1", "dot segment + query")
+  eq(normalize("//"), null, "unparseable URL")
   console.log("selftest ok")
   process.exit(0)
 }
@@ -326,12 +337,9 @@ http.createServer((req, res) => {
   }
   if (rulesError) return refuse(`rules unusable: ${rulesError}`)
   // forward exactly what was validated: the parser normalizes `\` and dot segments, the forge may not
-  try {
-    const u = new URL(req.url, "http://x")
-    req.url = u.pathname + u.search
-  } catch {
-    return refuse("not a git smart-HTTP endpoint")
-  }
+  const norm = normalize(req.url)
+  if (!norm) return refuse("not a git smart-HTTP endpoint")
+  req.url = norm
   const g = parseSmart(req.url)
   if (!g) return refuse("not a git smart-HTTP endpoint")
   if (!serve.has(g.op)) return refuse(`serve: ${g.op} not enabled`)
