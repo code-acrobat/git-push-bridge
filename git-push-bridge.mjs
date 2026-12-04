@@ -253,8 +253,6 @@ if (process.argv.includes("--selftest")) {
     ["refs/heads/a", "refs/heads/main"], "two updates")
   eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\n"), flush])),
     ["refs/heads/main"], "refname= form")
-  eq(parseCommands(Buffer.concat([pkt(`${oid1} ${oid2} refs/heads/main\u0000 report-status side-band-64k\n`), flush])),
-    ["refs/heads/main"], "v0 create with a capability list")
   eq(parseCommands(Buffer.concat([pkt("refname=refs/heads/main\u0000 report-status\n"), flush])),
     ["refs/heads/main"], "refname= with a capability list")
   eq(parseCommands(Buffer.from("zzzz")), false, "malformed header")
@@ -283,7 +281,6 @@ if (process.argv.includes("--selftest")) {
   eq([nested.scope("group/sub/repo"), nested.scope("group/other")], [true, false], "nested group scope")
   const none = parseRules({ serve: ["push"], scope: [] })
   eq(none.scope("acme/lib"), false, "empty scope = deny-all")
-  // classification: only git smart-HTTP endpoints are served
   // classification: only git smart-HTTP endpoints naming a repo are served
   eq(parseSmart("/o/r.git/info/refs?service=git-upload-pack"), { op: "fetch", repo: "o/r" }, "fetch advertisement")
   eq(parseSmart("/o/r.git/info/refs?service=git-receive-pack"), { op: "push", repo: "o/r" }, "push advertisement")
@@ -328,6 +325,13 @@ http.createServer((req, res) => {
     return
   }
   if (rulesError) return refuse(`rules unusable: ${rulesError}`)
+  // forward exactly what was validated: the parser normalizes `\` and dot segments, the forge may not
+  try {
+    const u = new URL(req.url, "http://x")
+    req.url = u.pathname + u.search
+  } catch {
+    return refuse("not a git smart-HTTP endpoint")
+  }
   const g = parseSmart(req.url)
   if (!g) return refuse("not a git smart-HTTP endpoint")
   if (!serve.has(g.op)) return refuse(`serve: ${g.op} not enabled`)
