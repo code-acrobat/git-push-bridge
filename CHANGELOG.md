@@ -7,6 +7,11 @@ change the rules file shape in a breaking way.
 
 ## [Unreleased]
 
+### Fixed
+
+- Repo paths containing `%` are refused, so a percent-encoded `..%2F` cannot
+  cross a `scope` boundary if the forge decodes it before routing.
+
 ## [0.1.0] - 2026-12-04
 
 First labelled release; the behaviour below is what earlier untagged revisions
